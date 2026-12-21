@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: LGPL-2.1-or-later */
 
 #include <fcntl.h>
+#include <linux/magic.h>
 #include <linux/nsfs.h>
 #include <sched.h>
 #include <stdlib.h>
@@ -8,12 +9,14 @@
 #include <sys/prctl.h> /* IWYU pragma: keep */
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/statvfs.h>
 #include <sysexits.h>
 #include <unistd.h>
 
 #include "sd-id128.h"
 
 #include "alloc-util.h"
+#include "capability-util.h"
 #include "fd-util.h"
 #include "fileio.h"
 #include "fs-util.h"
@@ -23,6 +26,7 @@
 #include "pidref.h"
 #include "process-util.h"
 #include "socket-util.h"
+#include "stat-util.h"
 #include "string-util.h"
 #include "tests.h"
 #include "tmpfile-util.h"
@@ -227,6 +231,41 @@ TEST(protect_kernel_logs) {
 
                 ASSERT_OK_ERRNO(setresuid(UID_NOBODY, UID_NOBODY, UID_NOBODY));
                 ASSERT_ERROR(xopenat(AT_FDCWD, "/dev/kmsg", O_RDONLY), EACCES);
+
+                _exit(EXIT_SUCCESS);
+        }
+}
+
+TEST(private_tmp_disconnected) {
+        static const NamespaceParameters p = {
+                .runtime_scope = RUNTIME_SCOPE_SYSTEM,
+                .private_tmp = PRIVATE_TMP_DISCONNECTED,
+                .private_var_tmp = PRIVATE_TMP_DISCONNECTED,
+        };
+        int r;
+
+        if (geteuid() != 0 || have_effective_cap(CAP_SYS_ADMIN) <= 0)
+                return (void) log_tests_skipped("not privileged");
+
+        r = dlopen_libmount(LOG_DEBUG);
+        if (ERRNO_IS_NEG_NOT_SUPPORTED(r))
+                return (void) log_tests_skipped("libmount support not compiled in");
+
+        ASSERT_OK(r);
+
+        r = ASSERT_OK(pidref_safe_fork("(private-tmp)", FORK_WAIT|FORK_LOG|FORK_DEATHSIG_SIGKILL, /* ret= */ NULL));
+
+        if (r == 0) {
+                ASSERT_OK_ZERO(setup_namespace(&p, /* reterr_path= */ NULL));
+
+                /* The private tmpfs instances should get the same flags as /tmp/ on the host usually has. */
+                FOREACH_STRING(path, "/tmp/", "/var/tmp/") {
+                        struct statvfs svfs;
+
+                        ASSERT_OK_POSITIVE(path_is_fs_type(path, TMPFS_MAGIC));
+                        ASSERT_OK_ERRNO(statvfs(path, &svfs));
+                        ASSERT_TRUE(FLAGS_SET(svfs.f_flag, ST_NOSUID|ST_NODEV));
+                }
 
                 _exit(EXIT_SUCCESS);
         }
